@@ -550,9 +550,14 @@ app.post('/api/auth/register', apiLimiter, authenticateToken, authorizeRoles('ad
       return res.status(400).json({ error: 'Datos incompletos' });
     }
 
-    // Verificar si ya existe
+    email = email ? normalizarEmail(email) : `${cedula}@sivico23.ve`;
+
+    // Verificar si ya existe (comparando cédula normalizada o email)
     const existente = await pool.query(
-      'SELECT * FROM usuarios WHERE cedula = $1 OR email = $2',
+      `SELECT id FROM usuarios 
+       WHERE cedula = $1 
+          OR regexp_replace(cedula, '[^0-9]', '', 'g') = $1 
+          OR LOWER(email) = LOWER($2)`,
       [cedula, email]
     );
 
@@ -583,6 +588,144 @@ app.post('/api/auth/register', apiLimiter, authenticateToken, authorizeRoles('ad
     });
   } catch (error) {
     handleError(res, error, 'Error en el registro de usuario');
+  }
+});
+
+// GET /api/usuarios — Listar todo el personal activo (Solo Administrador)
+app.get('/api/usuarios', authenticateToken, authorizeRoles('admin'), async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT u.id, u.cedula, u.nombre, u.apellido, u.email, u.activo,
+             r.id AS rol_id, r.nombre AS rol,
+             s.id AS sector_id, s.nombre AS sector_nombre,
+             u.created_at
+      FROM usuarios u
+      JOIN roles r ON u.rol_id = r.id
+      LEFT JOIN sectores s ON u.sector_id = s.id
+      WHERE u.activo = true
+      ORDER BY u.id ASC
+    `);
+    res.json({ usuarios: result.rows });
+  } catch (error) {
+    handleError(res, error, 'Error al listar personal');
+  }
+});
+
+// PUT /api/usuarios/:id/rol — Modificar el rol / nivel de un usuario (Solo Administrador)
+app.put('/api/usuarios/:id/rol', authenticateToken, authorizeRoles('admin'), async (req, res) => {
+  try {
+    const targetId = parseInt(req.params.id, 10);
+    const { rol, rol_id } = req.body;
+
+    if (!targetId || isNaN(targetId)) {
+      return res.status(400).json({ error: 'ID de usuario inválido' });
+    }
+
+    // Resolver nuevo rol_id
+    let nuevoRolId = rol_id;
+    let nombreRol = rol;
+    if (!nuevoRolId && rol) {
+      const rolQuery = await pool.query('SELECT id, nombre FROM roles WHERE nombre = $1', [rol.toLowerCase()]);
+      if (rolQuery.rows.length === 0) {
+        return res.status(400).json({ error: `El rol '${rol}' no existe en el sistema` });
+      }
+      nuevoRolId = rolQuery.rows[0].id;
+      nombreRol = rolQuery.rows[0].nombre;
+    } else if (nuevoRolId) {
+      const rolQuery = await pool.query('SELECT id, nombre FROM roles WHERE id = $1', [nuevoRolId]);
+      if (rolQuery.rows.length === 0) {
+        return res.status(400).json({ error: 'ID de rol inválido' });
+      }
+      nombreRol = rolQuery.rows[0].nombre;
+    } else {
+      return res.status(400).json({ error: 'Debe especificar el nuevo rol' });
+    }
+
+    // Buscar usuario objetivo
+    const usuarioTarget = await pool.query(
+      `SELECT u.id, u.cedula, u.nombre, u.apellido, r.nombre AS rol_actual 
+       FROM usuarios u 
+       JOIN roles r ON u.rol_id = r.id 
+       WHERE u.id = $1`,
+      [targetId]
+    );
+
+    if (usuarioTarget.rows.length === 0) {
+      return res.status(404).json({ error: 'Usuario no encontrado' });
+    }
+
+    const targetUser = usuarioTarget.rows[0];
+
+    // Regla de seguridad: Si el usuario objetivo es 'admin' y se quiere cambiar a otro rol,
+    // verificar que no sea el único admin activo
+    if (targetUser.rol_actual === 'admin' && nombreRol !== 'admin') {
+      const totalAdmins = await pool.query(
+        `SELECT COUNT(*) FROM usuarios u 
+         JOIN roles r ON u.rol_id = r.id 
+         WHERE r.nombre = 'admin' AND u.activo = true`
+      );
+      if (parseInt(totalAdmins.rows[0].count, 10) <= 1) {
+        return res.status(400).json({
+          error: 'Operación denegada: No se puede degradar al único administrador activo del sistema.'
+        });
+      }
+    }
+
+    // Actualizar rol
+    const updated = await pool.query(
+      `UPDATE usuarios 
+       SET rol_id = $1 
+       WHERE id = $2 
+       RETURNING id, cedula, nombre, apellido, email, rol_id, sector_id`,
+      [nuevoRolId, targetId]
+    );
+
+    console.log(`[ADMIN-PERSONAL] Usuario ID ${targetId} (${targetUser.cedula}) actualizado a rol '${nombreRol}' por Admin ID ${req.user.id}`);
+
+    res.json({
+      message: `Rol de ${targetUser.nombre} ${targetUser.apellido} actualizado a '${nombreRol}' exitosamente`,
+      usuario: { ...updated.rows[0], rol: nombreRol }
+    });
+  } catch (error) {
+    handleError(res, error, 'Error al actualizar rol de usuario');
+  }
+});
+
+// DELETE /api/usuarios/:id — Desactivar o eliminar usuario (Solo Administrador)
+app.delete('/api/usuarios/:id', authenticateToken, authorizeRoles('admin'), async (req, res) => {
+  try {
+    const targetId = parseInt(req.params.id, 10);
+    if (!targetId || isNaN(targetId)) {
+      return res.status(400).json({ error: 'ID de usuario inválido' });
+    }
+
+    // Regla de seguridad: No puede eliminarse a sí mismo
+    if (req.user && req.user.id === targetId) {
+      return res.status(400).json({ error: 'No puede eliminar su propia cuenta activa de administrador' });
+    }
+
+    // Verificar existencia y rol
+    const target = await pool.query(
+      `SELECT u.id, u.nombre, u.apellido, r.nombre AS rol 
+       FROM usuarios u 
+       JOIN roles r ON u.rol_id = r.id 
+       WHERE u.id = $1`,
+      [targetId]
+    );
+
+    if (target.rows.length === 0) {
+      return res.status(404).json({ error: 'Usuario no encontrado' });
+    }
+
+    try {
+      await pool.query('DELETE FROM usuarios WHERE id = $1', [targetId]);
+      res.json({ message: `Usuario ${target.rows[0].nombre} ${target.rows[0].apellido} eliminado correctamente` });
+    } catch (fkErr) {
+      await pool.query('UPDATE usuarios SET activo = false WHERE id = $1', [targetId]);
+      res.json({ message: 'Usuario desactivado correctamente (conservado para integridad histórica)' });
+    }
+  } catch (error) {
+    handleError(res, error, 'Error al eliminar usuario');
   }
 });
 
