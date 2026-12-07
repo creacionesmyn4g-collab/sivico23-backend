@@ -271,7 +271,7 @@ const schemas = {
   paciente: Joi.object({
     cedula: Joi.string().allow('', null),
     nombre: Joi.string().min(2).required(),
-    apellido: Joi.string().min(2).required(),
+    apellido: Joi.string().allow('', null).default(''),
     edad: Joi.number().min(0).max(120).allow(null),
     fecha_nacimiento: Joi.string().isoDate().allow(null, ''),
     sexo: Joi.string().valid('Masculino', 'Femenino', 'Otro').default('Masculino'),
@@ -410,7 +410,8 @@ const insertarPacienteRegistroCompleto = async (client, usuario_id, data) => {
   }
 
   // 1.5 Sincronizar Discapacidades (Fase 21)
-  if (paciente?.discapacidades) {
+  // Solo borrar/reemplazar si trae discapacidades o si el cliente indica explícitamente actualización
+  if (Array.isArray(paciente?.discapacidades) && (paciente.discapacidades.length > 0 || paciente.actualizar_discapacidades === true)) {
     await sincronizarDiscapacidades(client, paciente_id, paciente.discapacidades);
   }
 
@@ -915,7 +916,8 @@ app.get('/api/pacientes/:cedula/historial', authenticateToken, authorizeRoles('a
     const resPaciente = await pool.query(
       `SELECT p.id, p.cedula, p.nombre, p.apellido,
               EXTRACT(YEAR FROM AGE(CURRENT_DATE, p.fecha_nacimiento))::INTEGER AS edad,
-              p.sexo, p.telefono, s.nombre AS sector_nombre,
+              p.sexo, p.telefono, p.direccion, p.requiere_vigilancia_constante,
+              s.nombre AS sector_nombre,
               EXISTS (
                 SELECT 1 FROM tratamientos t
                 JOIN registros r ON t.registro_id = r.id
@@ -932,6 +934,16 @@ app.get('/api/pacientes/:cedula/historial', authenticateToken, authorizeRoles('a
       return res.status(404).json({ error: 'Paciente no encontrado' });
     }
     const paciente = resPaciente.rows[0];
+
+    // Obtener perfil de discapacidades (CONAPDIS)
+    const resc = await pool.query(
+      `SELECT pd.discapacidad_id, cd.nombre as discapacidad_nombre, pd.posee_certificado_conapdis, pd.numero_certificado, pd.observaciones
+       FROM paciente_discapacidades pd
+       JOIN cat_discapacidades cd ON pd.discapacidad_id = cd.id
+       WHERE pd.paciente_id = $1`,
+      [paciente.id]
+    );
+    paciente.discapacidades = resc.rows;
 
     // Obtener historia médica completa optimizada (Single Query - No N+1)
     const resHistoria = await pool.query(
@@ -1035,8 +1047,9 @@ app.post('/api/pacientes', apiLimiter, authenticateToken, authorizeRoles('admin'
 
     cedula = normalizarCedula(cedula);
     const cedulaRep = normalizarCedula(cedula_representante);
+    apellido = (apellido && String(apellido).trim()) ? String(apellido).trim() : '';
 
-    if (!nombre || !apellido || (!edad && edad !== 0 && !fecha_nacimiento)) {
+    if (!nombre || (!edad && edad !== 0 && !fecha_nacimiento)) {
       throw new Error('Datos requeridos incompletos');
     }
 
@@ -1333,6 +1346,7 @@ app.get('/api/registros', authenticateToken, authorizeRoles('admin', 'medico', '
               JOIN categorias_cie10 c2 ON pc2.categoria_id = c2.id
               WHERE t2.registro_id = r.id LIMIT 1) as patologia_categoria,
              u.nombre as vocero_nombre,
+             u.cedula as vocero_cedula,
              EXTRACT(YEAR FROM AGE(CURRENT_DATE, p.fecha_nacimiento))::INTEGER AS edad
       FROM registros r
       JOIN pacientes p ON r.paciente_id = p.id
@@ -1382,7 +1396,8 @@ app.get('/api/registros', authenticateToken, authorizeRoles('admin', 'medico', '
       },
       patologias: row.patologias || [],
       medicamentos: row.medicamentos || [],
-      vocero_nombre: row.vocero_nombre
+      vocero_nombre: row.vocero_nombre,
+      vocero_cedula: row.vocero_cedula
     }));
 
     res.json({
@@ -1665,7 +1680,7 @@ app.get('/api/estadisticas', authenticateToken, authorizeRoles('admin', 'medico'
     let timeFilter = 'WHERE 1=1'; 
     let params = [];
     if (startDate && endDate) {
-      timeFilter = 'WHERE r.fecha BETWEEN $1 AND $2';
+      timeFilter = "WHERE r.fecha >= $1::date AND r.fecha < ($2::date + INTERVAL '1 day')";
       params = [startDate, endDate];
     }
 
@@ -1695,7 +1710,7 @@ app.get('/api/estadisticas', authenticateToken, authorizeRoles('admin', 'medico'
        ${timeFilter}
        GROUP BY pc.nombre
        ORDER BY total DESC
-       LIMIT 5`,
+       LIMIT 50`,
       params
     );
 
@@ -1767,7 +1782,8 @@ app.get('/api/estadisticas', authenticateToken, authorizeRoles('admin', 'medico'
     const distTriaje = await pool.query(`
       SELECT
         CASE
-          WHEN EXTRACT(YEAR FROM AGE(CURRENT_DATE, p.fecha_nacimiento))::INTEGER >= 65 
+          WHEN p.requiere_vigilancia_constante = true
+               OR EXTRACT(YEAR FROM AGE(CURRENT_DATE, p.fecha_nacimiento))::INTEGER >= 65 
                OR EXTRACT(YEAR FROM AGE(CURRENT_DATE, p.fecha_nacimiento))::INTEGER <= 5 THEN 'Alta'
           WHEN EXISTS (
             SELECT 1 FROM tratamientos t2
@@ -2364,6 +2380,7 @@ app.get('/api/pacientes/:cedula/vacunas', authenticateToken, authorizeRoles('adm
     // Obtener vacunas aplicadas
     const aplicadasQuery = `
       SELECT rv.id, rv.vacuna_id, cv.nombre as vacuna_nombre, rv.numero_dosis, rv.fecha_aplicacion,
+             rv.lote_vacuna as nota,
              u.nombre || ' ' || u.apellido as aplicada_por_nombre
       FROM registro_vacunacion rv
       JOIN cat_vacunas_mpps cv ON rv.vacuna_id = cv.id
@@ -2543,6 +2560,7 @@ app.get('/api/reportes/vacunacion-pediatrica', authenticateToken, authorizeRoles
 
   } catch (error) {
     console.error("Error generando analíticas PAI:", error);
+    res.status(500).json({ error: 'Error generando analíticas PAI' });
   }
 });
 
@@ -2560,8 +2578,14 @@ app.get('/api/reportes/discapacidad', authenticateToken, authorizeRoles('admin',
           FROM (
             SELECT cd.nombre, COUNT(pd2.id) as count_row
             FROM cat_discapacidades cd
-            LEFT JOIN paciente_discapacidades pd2 ON cd.id = pd2.discapacidad_id
+            LEFT JOIN (
+              SELECT pd_in.id, pd_in.discapacidad_id
+              FROM paciente_discapacidades pd_in
+              JOIN pacientes p2 ON pd_in.paciente_id = p2.id
+              WHERE p2.activo = true
+            ) pd2 ON cd.id = pd2.discapacidad_id
             GROUP BY cd.nombre
+            ORDER BY count_row DESC, cd.nombre ASC
           ) sub
         ), '[]'::json) as distribucion_tipos
       FROM pacientes p
@@ -2571,13 +2595,38 @@ app.get('/api/reportes/discapacidad', authenticateToken, authorizeRoles('admin',
     const result = await pool.query(query);
     const data = result.rows[0];
 
+    const detalleRes = await pool.query(`
+      SELECT
+        p.id,
+        p.cedula,
+        p.nombre,
+        p.apellido,
+        EXTRACT(YEAR FROM AGE(CURRENT_DATE, p.fecha_nacimiento))::INTEGER AS edad,
+        COALESCE(s.nombre, 'N/A') AS sector,
+        p.requiere_vigilancia_constante,
+        json_agg(json_build_object(
+          'tipo', cd.nombre,
+          'posee_certificado_conapdis', pd.posee_certificado_conapdis,
+          'numero_certificado', pd.numero_certificado,
+          'observaciones', pd.observaciones
+        ) ORDER BY cd.id) AS discapacidades
+      FROM pacientes p
+      JOIN paciente_discapacidades pd ON p.id = pd.paciente_id
+      JOIN cat_discapacidades cd ON pd.discapacidad_id = cd.id
+      LEFT JOIN sectores s ON p.sector_id = s.id
+      WHERE p.activo = true
+      GROUP BY p.id, p.cedula, p.nombre, p.apellido, p.fecha_nacimiento, s.nombre, p.requiere_vigilancia_constante
+      ORDER BY p.nombre ASC, p.apellido ASC
+    `);
+
     res.json({
       total_poblacion: parseInt(data.total_poblacion || 0),
       total_con_discapacidad: parseInt(data.total_con_discapacidad || 0),
       total_vigilancia: parseInt(data.total_vigilancia || 0),
       total_certificados: parseInt(data.total_certificados || 0),
       indice_discapacidad: data.total_poblacion > 0 ? parseFloat(((data.total_con_discapacidad / data.total_poblacion) * 100).toFixed(1)) : 0,
-      distribucion_tipos: data.distribucion_tipos
+      distribucion_tipos: data.distribucion_tipos,
+      detalle_pacientes: detalleRes.rows
     });
   } catch (error) {
     console.error('Error generando analíticas de discapacidad:', error);
@@ -2805,7 +2854,7 @@ app.get('/api/ia/alertas-predictivas', authenticateToken, authorizeRoles('admin'
   }
 });
 
-app.post('/api/ia/sugerir-cie10', authenticateToken, authorizeRoles('admin', 'medico'), async (req, res) => {
+app.post('/api/ia/sugerir-cie10', authenticateToken, authorizeRoles('admin', 'medico', 'vocero'), async (req, res) => {
   const { sintomas } = req.body;
   if (!sintomas) return res.status(400).json({ error: 'Debes proporcionar los síntomas del paciente' });
 
