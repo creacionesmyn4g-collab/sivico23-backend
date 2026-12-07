@@ -2831,6 +2831,11 @@ app.get('/api/ia/alertas-predictivas', authenticateToken, authorizeRoles('admin'
       JOIN sectores s ON p.sector_id = s.id
       JOIN patologias_cie10 pc ON t.patologia_id = pc.id
       WHERE r.fecha >= CURRENT_DATE - INTERVAL '7 days'
+        AND p.activo = true
+        AND pc.codigo NOT LIKE 'Z00%'
+        AND pc.nombre NOT ILIKE '%examen médico general%'
+        AND pc.nombre NOT ILIKE '%control sano%'
+        AND pc.nombre NOT ILIKE '%consulta general%'
       GROUP BY s.nombre, pc.nombre
       HAVING COUNT(t.id) >= 3
       ORDER BY casos_recientes DESC
