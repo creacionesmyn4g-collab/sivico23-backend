@@ -114,6 +114,19 @@ const normalizarNombre = (str) => {
     .join(' ');
 };
 
+// ——— HELPER SQL UNIFICADO: Condición Crónica / Prioridad Media ———
+const SQL_TIENE_CRONICA_EXISTS = (patientAlias = 'p') => `EXISTS (
+  SELECT 1 FROM tratamientos tc
+  JOIN registros rc ON tc.registro_id = rc.id
+  JOIN patologias_cie10 pcc ON tc.patologia_id = pcc.id
+  LEFT JOIN categorias_cie10 cc ON pcc.categoria_id = cc.id
+  WHERE rc.paciente_id = ${patientAlias}.id
+    AND (
+      pcc.codigo IN ('I10', 'E11')
+      OR cc.nombre IN ('Cardiovasculares', 'Metabólicas')
+    )
+)`;
+
 // ——— HELPER: Adaptar fila de paciente para JSON (Patrón Adaptador) ———
 const adaptarPaciente = (row) => {
   if (!row) return null;
@@ -863,12 +876,7 @@ app.get('/api/pacientes', authenticateToken, authorizeRoles('admin', 'medico', '
 
     let query = `
       SELECT p.*, s.nombre AS sector_nombre,
-      EXISTS (
-        SELECT 1 FROM tratamientos t
-        JOIN registros r ON t.registro_id = r.id
-        JOIN patologias_cie10 pc ON t.patologia_id = pc.id
-        WHERE r.paciente_id = p.id AND (pc.codigo = 'I10' OR pc.codigo = 'E11')
-      ) AS tiene_cronica
+      ${SQL_TIENE_CRONICA_EXISTS('p')} AS tiene_cronica
       FROM pacientes p
       LEFT JOIN sectores s ON p.sector_id = s.id
       WHERE p.activo = true`;
@@ -890,10 +898,7 @@ app.get('/api/pacientes', authenticateToken, authorizeRoles('admin', 'medico', '
     const result = await pool.query(query, params);
 
     res.json({
-      pacientes: result.rows.map(row => ({
-        ...adaptarPaciente(row),
-        sector_nombre: row.sector // Compatibilidad con frontend
-      })),
+      pacientes: result.rows.map(adaptarPaciente),
       total: result.rowCount
     });
   } catch (error) {
@@ -918,12 +923,7 @@ app.get('/api/pacientes/:cedula/historial', authenticateToken, authorizeRoles('a
               EXTRACT(YEAR FROM AGE(CURRENT_DATE, p.fecha_nacimiento))::INTEGER AS edad,
               p.sexo, p.telefono, p.direccion, p.requiere_vigilancia_constante,
               s.nombre AS sector_nombre,
-              EXISTS (
-                SELECT 1 FROM tratamientos t
-                JOIN registros r ON t.registro_id = r.id
-                JOIN patologias_cie10 pc ON t.patologia_id = pc.id
-                WHERE r.paciente_id = p.id AND (pc.codigo = 'I10' OR pc.codigo = 'E11')
-              ) AS tiene_cronica
+              ${SQL_TIENE_CRONICA_EXISTS('p')} AS tiene_cronica
        FROM pacientes p
        LEFT JOIN sectores s ON p.sector_id = s.id
        WHERE (p.cedula = $1 OR p.id::text = $1) AND p.activo = true`,
@@ -1002,12 +1002,7 @@ app.get('/api/pacientes/:cedula', authenticateToken, authorizeRoles('admin', 'me
 
     const result = await pool.query(
       `SELECT p.*, s.nombre AS sector_nombre,
-       EXISTS (
-         SELECT 1 FROM tratamientos t
-         JOIN registros r ON t.registro_id = r.id
-         JOIN patologias_cie10 pc ON t.patologia_id = pc.id
-         WHERE r.paciente_id = p.id AND (pc.codigo = 'I10' OR pc.codigo = 'E11')
-       ) AS tiene_cronica
+       ${SQL_TIENE_CRONICA_EXISTS('p')} AS tiene_cronica
        FROM pacientes p 
        LEFT JOIN sectores s ON p.sector_id = s.id
        WHERE (p.cedula = $1 OR p.id::text = $1) AND p.activo = true`,
@@ -1316,7 +1311,9 @@ app.get('/api/registros', authenticateToken, authorizeRoles('admin', 'medico', '
     let query = `
       SELECT r.id, r.codigo, r.fecha, 
              p.cedula, p.nombre, p.apellido, p.fecha_nacimiento,
-             p.sexo, s.nombre AS sector,
+             p.sexo, p.requiere_vigilancia_constante,
+             ${SQL_TIENE_CRONICA_EXISTS('p')} AS tiene_cronica,
+             s.nombre AS sector,
              COALESCE((
                SELECT json_agg(json_build_object(
                  'nombre', pc2.nombre,
@@ -1352,7 +1349,7 @@ app.get('/api/registros', authenticateToken, authorizeRoles('admin', 'medico', '
       JOIN pacientes p ON r.paciente_id = p.id
       LEFT JOIN sectores s ON p.sector_id = s.id
       JOIN usuarios u ON r.usuario_id = u.id
-      WHERE 1 = 1
+      WHERE p.activo = true
     `;
     const params = [];
 
@@ -1385,7 +1382,9 @@ app.get('/api/registros', authenticateToken, authorizeRoles('admin', 'medico', '
         fecha_nacimiento: row.fecha_nacimiento,
         sexo: row.sexo,
         sector: row.sector,
-        edad: row.edad
+        edad: row.edad,
+        requiere_vigilancia_constante: !!row.requiere_vigilancia_constante,
+        tiene_cronica: !!row.tiene_cronica
       },
       patologia: {
         nombre: row.patologia_nombre || 'Consulta General',
@@ -1690,11 +1689,15 @@ app.get('/api/estadisticas', authenticateToken, authorizeRoles('admin', 'medico'
       params
     );
 
-    // 2. Total pacientes únicos atendidos en el periodo
-    const totalPacientes = await pool.query(
-      `SELECT COUNT(DISTINCT r.paciente_id) FROM registros r ${timeFilter}`,
-      params
-    );
+    // 2. Total pacientes únicos (Histórico: población activa total; con filtro de fechas: pacientes atendidos en el periodo)
+    const totalPacientes = (startDate && endDate)
+      ? await pool.query(
+          `SELECT COUNT(DISTINCT r.paciente_id) FROM registros r
+           JOIN pacientes p ON r.paciente_id = p.id
+           ${timeFilter} AND p.activo = true`,
+          params
+        )
+      : await pool.query('SELECT COUNT(*) FROM pacientes WHERE activo = true');
 
     // 3. Registros de hoy (siempre fijo o relativo al periodo)
     const registrosHoy = await pool.query(
@@ -1785,19 +1788,13 @@ app.get('/api/estadisticas', authenticateToken, authorizeRoles('admin', 'medico'
           WHEN p.requiere_vigilancia_constante = true
                OR EXTRACT(YEAR FROM AGE(CURRENT_DATE, p.fecha_nacimiento))::INTEGER >= 65 
                OR EXTRACT(YEAR FROM AGE(CURRENT_DATE, p.fecha_nacimiento))::INTEGER <= 5 THEN 'Alta'
-          WHEN EXISTS (
-            SELECT 1 FROM tratamientos t2
-            JOIN patologias_cie10 pc2 ON t2.patologia_id = pc2.id
-            JOIN categorias_cie10 c2 ON pc2.categoria_id = c2.id
-            JOIN registros r2 ON t2.registro_id = r2.id
-            WHERE r2.paciente_id = p.id AND c2.nombre IN ('Cardiovasculares', 'Metabólicas')
-          ) THEN 'Media'
+          WHEN ${SQL_TIENE_CRONICA_EXISTS('p')} THEN 'Media'
           ELSE 'Estándar'
         END AS prioridad,
         COUNT(DISTINCT p.id) as total
       FROM pacientes p
       JOIN registros r ON r.paciente_id = p.id
-      ${timeFilter}
+      ${timeFilter} AND p.activo = true
       GROUP BY prioridad
       ORDER BY total DESC
     `, params);
@@ -1808,7 +1805,7 @@ app.get('/api/estadisticas', authenticateToken, authorizeRoles('admin', 'medico'
       FROM pacientes p
       JOIN sectores s ON p.sector_id = s.id
       JOIN registros r ON r.paciente_id = p.id
-      ${timeFilter}
+      ${timeFilter} AND p.activo = true
       GROUP BY s.nombre
       ORDER BY total_pacientes DESC
     `, params);
@@ -2145,153 +2142,7 @@ app.post('/api/admin/medicamentos/canonizar', authenticateToken, authorizeRoles(
 });
 
 
-// ============================================================
-// RUTAS DE SINCRONIZACIÓN (OFFLINE → ONLINE)
-// ============================================================
-
-// POST /api/sync — Sincronizar registros offline
-app.post('/api/sync', authenticateToken, authorizeRoles('admin', 'medico', 'vocero'), async (req, res) => {
-  const client = await pool.connect();
-
-  try {
-    await client.query('BEGIN');
-
-    // Verificar si el usuario existe antes de sincronizar
-    const usuario_id = req.user.id;
-    const checkUser = await client.query('SELECT id FROM usuarios WHERE id = $1 AND activo = true', [usuario_id]);
-    if (checkUser.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(401).json({
-        error: 'Sesión inválida o usuario inexistente',
-        requireLogout: true,
-        detalle: 'El usuario vocero no fue encontrado. Por favor, cierre sesión y vuelva a ingresar.'
-      });
-    }
-
-    const { registros_offline } = req.body;
-    const resultados = [];
-
-    for (const reg of registros_offline) {
-      try {
-        const cedulaPac = normalizarCedula(reg.paciente.cedula);
-        const fechaNacSync = reg.paciente.edad ? fechaNacimientoDesdeEdad(reg.paciente.edad) : null;
-        let paciente;
-
-        if (cedulaPac) {
-          paciente = await client.query(
-            'SELECT id FROM pacientes WHERE cedula = $1',
-            [cedulaPac]
-          );
-        } else {
-          // Si no tiene cédula (infante), buscar por nombre + apellido + fecha_nacimiento
-          paciente = await client.query(
-            'SELECT id FROM pacientes WHERE nombre = $1 AND apellido = $2 AND fecha_nacimiento = $3 AND activo = true',
-            [reg.paciente.nombre, reg.paciente.apellido, fechaNacSync]
-          );
-        }
-
-        if (paciente.rows.length === 0) {
-          let sector_id = null;
-          if (reg.paciente.sector) {
-            const resS = await client.query('SELECT id FROM sectores WHERE nombre = $1', [reg.paciente.sector]);
-            sector_id = resS.rows[0]?.id || null;
-          }
-
-          paciente = await client.query(
-            `INSERT INTO pacientes(cedula, nombre, apellido, fecha_nacimiento, sexo, telefono, sector_id, direccion)
-             VALUES($1, $2, $3, $4, $5, $6, $7, $8)
-             RETURNING id`,
-            [
-              cedulaPac || null,
-              reg.paciente.nombre,
-              reg.paciente.apellido,
-              fechaNacSync,
-              reg.paciente.sexo,
-              reg.paciente.telefono,
-              sector_id,
-              reg.paciente.direccion || null
-            ]
-          );
-        }
-
-        const paciente_id = paciente.rows[0].id;
-
-        // Insertar registro — BUG FIX: generar codigo si viene null
-        let codigoSync = reg.codigo || `SYNC - ${Date.now()} -${Math.random().toString(36).substr(2, 5).toUpperCase()} `;
-        const registro = await client.query(
-          `INSERT INTO registros(codigo, paciente_id, usuario_id, fecha)
-           VALUES($1, $2, $3, $4)
-           RETURNING id`,
-          [codigoSync, paciente_id, req.user.id, reg.fecha || new Date()]
-        );
-        const registro_id = registro.rows[0].id;
-
-        // --- NUEVO: Sincronizar Tratamientos y Medicamentos ---
-        for (const t of (reg.tratamientos || [])) {
-          let cie10 = t.patologia?.cie10 || t.cie10 || (typeof t.patologia === 'string' ? t.patologia : 'Z00.0');
-          if (cie10.length > 10) cie10 = 'Z00.0';
-
-          // Buscar patologia_id con UPSERT de IA
-          let resP = await client.query('SELECT id FROM patologias_cie10 WHERE codigo = $1', [cie10]);
-          if (resP.rows.length === 0) {
-            console.warn(`[IA-UPSERT] Código CIE-10 no encontrado en BD: ${cie10}. Insertado automáticamente (Sync).`);
-            const nombrePatologia = t.patologia?.nombre || t.patologia?.descripcion || `Patología ${cie10}`;
-            const catRes = await client.query("SELECT id FROM categorias_cie10 WHERE nombre = 'Generales' LIMIT 1");
-            const categoria_id = catRes.rows[0]?.id || null;
-            resP = await client.query(
-              `INSERT INTO patologias_cie10 (codigo, nombre, categoria_id)
-               VALUES ($1, $2, $3)
-               ON CONFLICT (codigo) DO UPDATE SET nombre = EXCLUDED.nombre
-               RETURNING id`,
-              [cie10, nombrePatologia, categoria_id]
-            );
-          }
-          const patologia_id = resP.rows[0]?.id || 4; // Default Z00.0
-
-          const tIns = await client.query(
-            `INSERT INTO tratamientos(registro_id, patologia_id, descripcion) VALUES($1, $2, $3) RETURNING id`,
-            [registro_id, patologia_id, t.patologia?.nombre || (typeof t.patologia === 'string' ? t.patologia : 'Consulta')]
-          );
-          const t_id = tIns.rows[0].id;
-
-          for (const m of (t.medicamentos || [])) {
-            let pres = m.presentacion_seleccionada ? `${m.presentacion_seleccionada.forma || ''} ${m.presentacion_seleccionada.mg || ''}`.trim() : m.presentacion;
-            const medNombreSync = m.nombre && m.nombre !== 'Medicamento' ? m.nombre : (t.patologia?.nombre ? `Med. para ${t.patologia.nombre}` : 'Medicamento no especificado');
-            await client.query(
-              `INSERT INTO medicamentos(tratamiento_id, nombre, presentacion, dosis, es_oficial) VALUES($1, $2, $3, $4, false)`,
-              [t_id, medNombreSync, pres || null, m.dosis_seleccionada?.valor || m.dosis || null]
-            );
-          }
-        }
-
-        resultados.push({
-          codigo_offline: reg.codigo,
-          id_servidor: registro.rows[0].id,
-          status: 'sincronizado'
-        });
-      } catch (error) {
-        resultados.push({
-          codigo_offline: reg.codigo,
-          status: 'error',
-          mensaje: error.message
-        });
-      }
-    }
-
-    await client.query('COMMIT');
-
-    res.json({
-      message: 'Sincronización completada',
-      resultados
-    });
-  } catch (error) {
-    await client.query('ROLLBACK');
-    console.error('Error en sincronización:', error);
-    res.status(500).json({ error: 'Error interno del servidor' });
-  } finally {
-    client.release();
-  }
-});
+// (Nota: La ruta canónica POST /api/sync está definida en la sección principal)
 
 // ============================================================
 // RUTAS DE DISCAPACIDAD Y MOVILIDAD REDUCIDA (FASE 2)
@@ -2390,14 +2241,19 @@ app.get('/api/pacientes/:cedula/vacunas', authenticateToken, authorizeRoles('adm
     `;
     const aplicadasRes = await pool.query(aplicadasQuery, [paciente.id]);
 
-    // Resumen del esquema (Enviamos dosis_totales real y dosis_requeridas para compatibilidad estricta con FE viejo/nuevo)
+    // Resumen del esquema (Enviamos dosis_totales real, alias legacy y metadatos de frasco multidosis)
     const esquemaRes = await pool.query(`
       SELECT id, nombre, edad_minima_meses, 
              COALESCE(dosis_totales, 1) as dosis_totales,
              COALESCE(dosis_totales, 1) as dosis_requeridas,
-             descripcion
+             descripcion,
+             COALESCE(es_rutina_pai, true) as es_rutina_pai,
+             COALESCE(dosis_por_frasco, 1) as dosis_por_frasco,
+             COALESCE(es_liofilizada, false) as es_liofilizada,
+             COALESCE(vida_util_abierto_horas, 0) as vida_util_abierto_horas,
+             COALESCE(umbral_apertura, 1) as umbral_apertura
       FROM cat_vacunas_mpps 
-      ORDER BY edad_minima_meses ASC
+      ORDER BY edad_minima_meses ASC, id ASC
     `);
     
     res.json({
@@ -2480,29 +2336,101 @@ app.get('/api/reportes/vacunas', authenticateToken, authorizeRoles('admin', 'med
   }
 });
 
-// Endpoint Maestro Fase 19: Radiografía Epidemiológica de Vacunación Pediátrica
+// PUT /api/catalogos/vacunas/:id — Configurar presentación de frasco y quórum PAI
+app.put('/api/catalogos/vacunas/:id', authenticateToken, authorizeRoles('admin', 'medico'), async (req, res) => {
+  try {
+    const vacunaId = parseInt(req.params.id, 10);
+    if (!vacunaId || vacunaId <= 0) {
+      return res.status(400).json({ error: 'ID de vacuna inválido' });
+    }
+
+    const { dosis_por_frasco, umbral_apertura, vida_util_abierto_horas, es_rutina_pai, es_liofilizada } = req.body;
+    const doses = dosis_por_frasco !== undefined ? parseInt(dosis_por_frasco, 10) : undefined;
+    const umbral = umbral_apertura !== undefined ? parseInt(umbral_apertura, 10) : undefined;
+    const horas = vida_util_abierto_horas !== undefined ? parseInt(vida_util_abierto_horas, 10) : undefined;
+
+    if (doses !== undefined && (isNaN(doses) || doses < 1 || doses > 100)) {
+      return res.status(400).json({ error: 'dosis_por_frasco debe estar entre 1 y 100' });
+    }
+    if (umbral !== undefined && (isNaN(umbral) || umbral < 1 || umbral > 100)) {
+      return res.status(400).json({ error: 'umbral_apertura debe estar entre 1 y 100' });
+    }
+    if (horas !== undefined && (isNaN(horas) || horas < 0 || horas > 720)) {
+      return res.status(400).json({ error: 'vida_util_abierto_horas debe estar entre 0 y 720' });
+    }
+
+    const result = await pool.query(`
+      UPDATE cat_vacunas_mpps
+      SET dosis_por_frasco = COALESCE($1, dosis_por_frasco),
+          umbral_apertura = COALESCE($2, umbral_apertura),
+          vida_util_abierto_horas = COALESCE($3, vida_util_abierto_horas),
+          es_rutina_pai = COALESCE($4, es_rutina_pai),
+          es_liofilizada = COALESCE($5, es_liofilizada)
+      WHERE id = $6
+      RETURNING *
+    `, [doses ?? null, umbral ?? null, horas ?? null, es_rutina_pai ?? null, es_liofilizada ?? null, vacunaId]);
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'Vacuna no encontrada' });
+    }
+
+    res.json({ success: true, vacuna: result.rows[0] });
+  } catch (error) {
+    handleError(res, error, 'Error actualizando configuración de frasco PAI');
+  }
+});
+
+// POST /api/device-tokens — Registrar o refrescar Expo Push Token
+app.post('/api/device-tokens', authenticateToken, async (req, res) => {
+  try {
+    const { token, plataforma, tipo = 'expo' } = req.body;
+    if (!token || !plataforma) {
+      return res.status(400).json({ error: 'token y plataforma son obligatorios' });
+    }
+
+    const result = await pool.query(`
+      INSERT INTO device_tokens (usuario_id, token, plataforma, tipo, activo, updated_at)
+      VALUES ($1, $2, $3, $4, true, NOW())
+      ON CONFLICT (usuario_id, token) DO UPDATE SET
+        plataforma = EXCLUDED.plataforma,
+        tipo = EXCLUDED.tipo,
+        activo = true,
+        updated_at = NOW()
+      RETURNING id, usuario_id, plataforma, tipo, activo, updated_at
+    `, [req.user.id, String(token).trim(), String(plataforma).trim(), String(tipo).trim()]);
+
+    res.status(201).json({ success: true, device_token: result.rows[0] });
+  } catch (error) {
+    handleError(res, error, 'Error registrando token de dispositivo');
+  }
+});
+
+// Endpoint Maestro Fase 19 + Quórum Frascos Multidosis: Radiografía Epidemiológica PAI
 app.get('/api/reportes/vacunacion-pediatrica', authenticateToken, authorizeRoles('admin', 'medico', 'vocero'), async (req, res) => {
   try {
-    // 1. Obtener todas las vacunas del MPPS
-    const vacunasRes = await pool.query('SELECT * FROM cat_vacunas_mpps');
-    const vacunas = vacunasRes.rows;
+    // 1. Obtener vacunas del MPPS (rutina PAI vs especiales/post-exposición)
+    const vacunasRes = await pool.query('SELECT * FROM cat_vacunas_mpps ORDER BY edad_minima_meses ASC, id ASC');
+    const todasVacunas = vacunasRes.rows;
+    const vacunasRutina = todasVacunas.filter(v => v.es_rutina_pai !== false);
 
-    // 2. Obtener todos los niños (<= 12 años, es decir 144 meses) usando cálculo robusto PostgreSQL
+    // 2. Obtener todos los niños activos (<= 12 años = 144 meses) con datos de contacto y sector
     const pacientesRes = await pool.query(`
-      SELECT id, nombre, apellido, fecha_nacimiento,
-             (EXTRACT(YEAR FROM age(CURRENT_DATE, fecha_nacimiento)) * 12 + 
-              EXTRACT(MONTH FROM age(CURRENT_DATE, fecha_nacimiento))) AS edad_meses
-      FROM pacientes 
-      WHERE activo = true AND fecha_nacimiento IS NOT NULL 
-        AND fecha_nacimiento >= (CURRENT_DATE - INTERVAL '12 years')
+      SELECT p.id, p.cedula, p.cedula_representante, p.nombre, p.apellido, p.telefono,
+             p.fecha_nacimiento, s.nombre AS sector,
+             (EXTRACT(YEAR FROM age(CURRENT_DATE, p.fecha_nacimiento)) * 12 + 
+              EXTRACT(MONTH FROM age(CURRENT_DATE, p.fecha_nacimiento)))::INTEGER AS edad_meses
+      FROM pacientes p
+      LEFT JOIN sectores s ON p.sector_id = s.id
+      WHERE p.activo = true AND p.fecha_nacimiento IS NOT NULL 
+        AND p.fecha_nacimiento >= (CURRENT_DATE - INTERVAL '12 years')
+      ORDER BY p.fecha_nacimiento DESC
     `);
-    
+
     const infantes = pacientesRes.rows;
-    // fallback edad_meses to 0 if null
-    infantes.forEach(i => i.edad_meses = i.edad_meses || 0);
+    infantes.forEach(i => { i.edad_meses = Number(i.edad_meses) || 0; });
     const infantIds = infantes.map(p => p.id);
 
-    // 3. Obtener el registro de vacunación de todos estos niños
+    // 3. Obtener las dosis aplicadas de estos infantes
     let aplicaciones = [];
     if (infantIds.length > 0) {
       const appRes = await pool.query(`
@@ -2513,49 +2441,124 @@ app.get('/api/reportes/vacunacion-pediatrica', authenticateToken, authorizeRoles
       aplicaciones = appRes.rows;
     }
 
-    // 4. Motor Analítico en memoria cruzando datos Requeridos vs Obtenidos
-    let totalInfantes = infantes.length;
-    let infantesProtegidos = 0; 
-    let vacunasAtrasadas = {}; 
-    
-    vacunas.forEach(v => {
-      vacunasAtrasadas[v.id] = { id: v.id, nombre: v.nombre, faltantes: 0 };
+    // 4. Motor Analítico: Cobertura PAI rutinaria + Quórum para apertura de frascos multidosis
+    const totalInfantes = infantes.length;
+    let infantesProtegidos = 0;
+    const mapaVacunas = {};
+
+    vacunasRutina.forEach(v => {
+      const dosisFrasco = Math.max(parseInt(v.dosis_por_frasco, 10) || 1, 1);
+      const umbral = Math.max(parseInt(v.umbral_apertura, 10) || 1, 1);
+      mapaVacunas[v.id] = {
+        vacuna_id: v.id,
+        id: v.id,
+        nombre: v.nombre,
+        edad_minima_meses: v.edad_minima_meses ?? 0,
+        dosis_totales: v.dosis_totales || 1,
+        es_liofilizada: !!v.es_liofilizada,
+        dosis_por_frasco: dosisFrasco,
+        vida_util_abierto_horas: parseInt(v.vida_util_abierto_horas, 10) || 0,
+        umbral_apertura: umbral,
+        faltantes: 0,
+        ninos: []
+      };
     });
 
     infantes.forEach(infante => {
       let esquemaCompleto = true;
       const dosisAplicadas = aplicaciones.filter(a => a.paciente_id === infante.id);
-      
-      vacunas.forEach(vac => {
-         // Si el niño ya tiene la edad mínima para recibir ESTA vacuna
-         if (infante.edad_meses >= vac.edad_minima_meses) {
-             const dosisPuestas = dosisAplicadas.filter(a => a.vacuna_id === vac.id).length;
-             const requeridas = vac.dosis_totales || 1;
-             
-             if (dosisPuestas < requeridas) {
-                 esquemaCompleto = false; // El niño está Atrasado/En Riesgo
-                 // Sumar al ranking de brechas comunitarias la cantidad de niños a los que les falta
-                 vacunasAtrasadas[vac.id].faltantes += 1;
-             }
-         }
+
+      vacunasRutina.forEach(vac => {
+        if (infante.edad_meses >= (vac.edad_minima_meses ?? 0)) {
+          const dosisPuestas = dosisAplicadas.filter(a => a.vacuna_id === vac.id).length;
+          const requeridas = vac.dosis_totales || 1;
+
+          if (dosisPuestas < requeridas) {
+            esquemaCompleto = false;
+            const entry = mapaVacunas[vac.id];
+            entry.faltantes += 1;
+            entry.ninos.push({
+              id: infante.id,
+              nombre: infante.nombre,
+              apellido: infante.apellido,
+              cedula: infante.cedula,
+              cedula_representante: infante.cedula_representante,
+              telefono: infante.telefono,
+              sector: infante.sector || 'Sin sector',
+              edad_meses: infante.edad_meses,
+              dosis_aplicadas: dosisPuestas,
+              dosis_requeridas: requeridas
+            });
+          }
+        }
       });
-      
-      // Si salió del ciclo foreach intacto, es un niño 100% inmunizado (Inmunidad de Rebaño)
+
       if (esquemaCompleto) infantesProtegidos++;
     });
 
-    // 5. Ordenar el Top de Riesgo Epidemiológico Comunitario
-    const ranking = Object.values(vacunasAtrasadas)
+    // 5. Ordenar Top 5 de brechas epidemiológicas (compatibilidad con APK actual)
+    const ranking = Object.values(mapaVacunas)
       .filter(v => v.faltantes > 0)
-      .sort((a,b) => b.faltantes - a.faltantes)
-      .slice(0, 5); 
+      .map(v => ({ id: v.id, nombre: v.nombre, faltantes: v.faltantes }))
+      .sort((a, b) => b.faltantes - a.faltantes)
+      .slice(0, 5);
+
+    // 6. Estado de convocatoria por frasco multidosis
+    const estadoRank = {
+      LISTO_PARA_ABRIR: 0,
+      EN_ESPERA_QUORUM: 1,
+      MONODOSIS: 2,
+      SIN_PENDIENTES: 3
+    };
+
+    const convocatoriasFrasco = Object.values(mapaVacunas).map(v => {
+      const pendientes = v.faltantes;
+      let estadoApertura = 'SIN_PENDIENTES';
+      if (pendientes > 0) {
+        if (v.dosis_por_frasco <= 1) {
+          estadoApertura = 'MONODOSIS';
+        } else if (pendientes >= v.umbral_apertura) {
+          estadoApertura = 'LISTO_PARA_ABRIR';
+        } else {
+          estadoApertura = 'EN_ESPERA_QUORUM';
+        }
+      }
+
+      const porcentajeUmbral = v.dosis_por_frasco <= 1
+        ? (pendientes > 0 ? 100 : 0)
+        : Math.min(Math.round((pendientes / v.umbral_apertura) * 100), 999);
+
+      return {
+        vacuna_id: v.vacuna_id,
+        nombre: v.nombre,
+        es_liofilizada: v.es_liofilizada,
+        dosis_por_frasco: v.dosis_por_frasco,
+        vida_util_abierto_horas: v.vida_util_abierto_horas,
+        umbral_apertura: v.umbral_apertura,
+        ninos_pendientes: pendientes,
+        porcentaje_umbral: porcentajeUmbral,
+        frascos_requeridos: pendientes > 0 ? Math.ceil(pendientes / v.dosis_por_frasco) : 0,
+        estado_apertura: estadoApertura,
+        ninos: v.ninos
+      };
+    }).sort((a, b) => {
+      const diffEstado = estadoRank[a.estado_apertura] - estadoRank[b.estado_apertura];
+      if (diffEstado !== 0) return diffEstado;
+      return b.porcentaje_umbral - a.porcentaje_umbral;
+    });
 
     res.json({
-       total_infantes: totalInfantes,
-       protegidos: infantesProtegidos,
-       riesgo: totalInfantes - infantesProtegidos,
-       cobertura_pct: totalInfantes > 0 ? parseFloat(((infantesProtegidos / totalInfantes) * 100).toFixed(1)) : 0,
-       ranking_brechas: ranking
+      total_infantes: totalInfantes,
+      protegidos: infantesProtegidos,
+      riesgo: totalInfantes - infantesProtegidos,
+      cobertura_pct: totalInfantes > 0 ? parseFloat(((infantesProtegidos / totalInfantes) * 100).toFixed(1)) : 0,
+      ranking_brechas: ranking,
+      convocatorias_frasco: convocatoriasFrasco,
+      resumen_frascos: {
+        listos_para_abrir: convocatoriasFrasco.filter(c => c.estado_apertura === 'LISTO_PARA_ABRIR').length,
+        en_espera_quorum: convocatoriasFrasco.filter(c => c.estado_apertura === 'EN_ESPERA_QUORUM').length,
+        monodosis_pendientes: convocatoriasFrasco.filter(c => c.estado_apertura === 'MONODOSIS').length
+      }
     });
 
   } catch (error) {
