@@ -483,6 +483,14 @@ const insertarPacienteRegistroCompleto = async (client, usuario_id, data) => {
 };
 
 // ——— MIDDLEWARE DE AUTENTICACIÓN ———
+const getJwtSecret = () => {
+  if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('JWT_SECRET es obligatorio en entorno production');
+  }
+  return 'sivico23_dev_only_secret';
+};
+
 const authenticateToken = (req, res, next) => {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
@@ -491,14 +499,7 @@ const authenticateToken = (req, res, next) => {
     return res.status(401).json({ error: 'Token requerido' });
   }
 
-  // Permitir token de desarrollo en entorno DEV
-  const devToken = process.env.DEV_TOKEN;
-  if (process.env.NODE_ENV === 'development' && devToken && token === devToken) {
-    req.user = { id: 1, cedula: 'V-00000000', rol: 'medico', dev: true };
-    return next();
-  }
-
-  jwt.verify(token, process.env.JWT_SECRET || 'sivico23_secret_key', (err, user) => {
+  jwt.verify(token, getJwtSecret(), (err, user) => {
     if (err) {
       return res.status(403).json({ error: 'Token inválido' });
     }
@@ -526,8 +527,8 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', time: new Date().toISOString() });
 });
 
-// GET /api/diagnostico — Diagnóstico de conexión a BD (TEMPORAL)
-app.get('/api/diagnostico', async (req, res) => {
+// GET /api/diagnostico — Diagnóstico de conexión a BD (Solo Admin autenticado)
+app.get('/api/diagnostico', authenticateToken, authorizeRoles('admin'), async (req, res) => {
   const info = {
     node_env: process.env.NODE_ENV,
     has_database_url: !!process.env.DATABASE_URL,
@@ -780,7 +781,7 @@ app.post('/api/auth/login', loginLimiter, sanitizarCredenciales, async (req, res
     // Generar token JWT
     const token = jwt.sign(
       { id: usuario.id, cedula: usuario.cedula, rol: usuario.rol },
-      process.env.JWT_SECRET || 'sivico23_secret_key',
+      getJwtSecret(),
       { expiresIn: '7d' }
     );
 
@@ -1119,6 +1120,7 @@ app.post('/api/pacientes', apiLimiter, authenticateToken, authorizeRoles('admin'
     }
 
     await client.query('COMMIT');
+    setImmediate(() => { notificarQuorumPaiSiCorresponde().catch(() => {}); });
     res.status(esNuevo ? 201 : 200).json({
       message: esNuevo ? 'Paciente creado exitosamente' : 'Paciente actualizado',
       paciente: adaptarPaciente(paciente),
@@ -1244,6 +1246,7 @@ app.post('/api/registros', apiLimiter, authenticateToken, authorizeRoles('admin'
 
     await client.query('COMMIT');
     console.log(`[REGISTRO] ✅ Guardado exitoso: ${result.codigo} (ID: ${result.id})`);
+    setImmediate(() => { notificarQuorumPaiSiCorresponde().catch(() => {}); });
     res.status(201).json({ success: true, codigo: result.codigo, id: result.id });
 
   } catch (error) {
@@ -1590,6 +1593,16 @@ app.post('/api/alertas', authenticateToken, async (req, res) => {
     );
 
     console.log(`[SOS] 🚨 Alerta registrada: ID ${result.rows[0].id} - Usuario: ${usuario_id}`);
+
+    // Enviar notificación push en segundo plano al personal comunitario
+    setImmediate(() => {
+      enviarPushExpo({
+        title: `🚨 Emergencia SOS: ${tipo}`,
+        body: direccion ? `Sector/Ubicación: ${direccion}` : 'Se activó una alerta de emergencia comunitaria.',
+        data: { tipo: 'sos', alerta_id: result.rows[0].id },
+        excludeUserId: usuario_id,
+      }).catch(() => {});
+    });
 
     res.status(201).json({
       message: 'Alerta registrada exitosamente',
@@ -2405,162 +2418,257 @@ app.post('/api/device-tokens', authenticateToken, async (req, res) => {
   }
 });
 
+// ——— HELPERS PUSH EXPO & MOTOR QUÓRUM PAI (FASE 3) ———
+const enviarPushExpo = async ({ title, body, data = {}, excludeUserId = null, roles = null }) => {
+  try {
+    const params = [];
+    let sql = `
+      SELECT DISTINCT dt.token
+      FROM device_tokens dt
+      JOIN usuarios u ON dt.usuario_id = u.id
+      LEFT JOIN roles r ON u.rol_id = r.id
+      WHERE dt.activo = true
+        AND u.activo = true
+        AND (dt.token LIKE 'ExponentPushToken[%' OR dt.token LIKE 'ExpoPushToken[%')
+    `;
+    if (excludeUserId) {
+      params.push(excludeUserId);
+      sql += ` AND u.id <> $${params.length}`;
+    }
+    if (Array.isArray(roles) && roles.length > 0) {
+      params.push(roles.map(r => String(r).toLowerCase()));
+      sql += ` AND LOWER(r.nombre) = ANY($${params.length})`;
+    }
+
+    const resTokens = await pool.query(sql, params);
+    const tokens = resTokens.rows.map(r => r.token).filter(Boolean);
+    if (tokens.length === 0) return { enviados: 0 };
+
+    const axios = require('axios');
+    let enviados = 0;
+    for (let i = 0; i < tokens.length; i += 100) {
+      const lote = tokens.slice(i, i + 100);
+      const messages = lote.map(to => ({ to, sound: 'default', title, body, data }));
+      const pushRes = await axios.post('https://exp.host/--/api/v2/push/send', messages, {
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        timeout: 8000,
+      });
+      const tickets = pushRes.data?.data || [];
+      enviados += lote.length;
+
+      // Desactivar tokens expirados/desinstalados reportados por Expo
+      for (let idx = 0; idx < tickets.length; idx++) {
+        if (tickets[idx]?.details?.error === 'DeviceNotRegistered' && lote[idx]) {
+          await pool.query('UPDATE device_tokens SET activo = false WHERE token = $1', [lote[idx]]).catch(() => {});
+        }
+      }
+    }
+    return { enviados };
+  } catch (err) {
+    console.warn('[PUSH-EXPO] Aviso no bloqueante:', err.message);
+    return { enviados: 0 };
+  }
+};
+
+const calcularEstadoPai = async () => {
+  const vacunasRes = await pool.query('SELECT * FROM cat_vacunas_mpps ORDER BY edad_minima_meses ASC, id ASC');
+  const vacunasRutina = vacunasRes.rows.filter(v => v.es_rutina_pai !== false);
+
+  const pacientesRes = await pool.query(`
+    SELECT p.id, p.cedula, p.cedula_representante, p.nombre, p.apellido,
+           COALESCE(NULLIF(TRIM(p.telefono), ''), rep.telefono) AS telefono,
+           TRIM(CONCAT(COALESCE(rep.nombre, ''), ' ', COALESCE(rep.apellido, ''))) AS representante_nombre,
+           p.fecha_nacimiento, s.nombre AS sector,
+           (EXTRACT(YEAR FROM age(CURRENT_DATE, p.fecha_nacimiento)) * 12 + 
+            EXTRACT(MONTH FROM age(CURRENT_DATE, p.fecha_nacimiento)))::INTEGER AS edad_meses
+    FROM pacientes p
+    LEFT JOIN sectores s ON p.sector_id = s.id
+    LEFT JOIN LATERAL (
+      SELECT rpac.nombre, rpac.apellido, rpac.telefono
+      FROM pacientes rpac
+      WHERE p.cedula_representante IS NOT NULL
+        AND TRIM(p.cedula_representante) <> ''
+        AND rpac.activo = true
+        AND regexp_replace(COALESCE(rpac.cedula, ''), '[^0-9]', '', 'g')
+          = regexp_replace(p.cedula_representante, '[^0-9]', '', 'g')
+      LIMIT 1
+    ) rep ON true
+    WHERE p.activo = true AND p.fecha_nacimiento IS NOT NULL 
+      AND p.fecha_nacimiento >= (CURRENT_DATE - INTERVAL '12 years')
+    ORDER BY p.fecha_nacimiento DESC
+  `);
+
+  const infantes = pacientesRes.rows;
+  infantes.forEach(i => { i.edad_meses = Number(i.edad_meses) || 0; });
+  const infantIds = infantes.map(p => p.id);
+
+  let aplicaciones = [];
+  if (infantIds.length > 0) {
+    const appRes = await pool.query(
+      'SELECT paciente_id, vacuna_id, numero_dosis FROM registro_vacunacion WHERE paciente_id = ANY($1)',
+      [infantIds]
+    );
+    aplicaciones = appRes.rows;
+  }
+
+  const totalInfantes = infantes.length;
+  let infantesProtegidos = 0;
+  const mapaVacunas = {};
+
+  vacunasRutina.forEach(v => {
+    const dosisFrasco = Math.max(parseInt(v.dosis_por_frasco, 10) || 1, 1);
+    const umbral = Math.max(parseInt(v.umbral_apertura, 10) || 1, 1);
+    mapaVacunas[v.id] = {
+      vacuna_id: v.id,
+      id: v.id,
+      nombre: v.nombre,
+      edad_minima_meses: v.edad_minima_meses ?? 0,
+      dosis_totales: v.dosis_totales || 1,
+      es_liofilizada: !!v.es_liofilizada,
+      dosis_por_frasco: dosisFrasco,
+      vida_util_abierto_horas: parseInt(v.vida_util_abierto_horas, 10) || 0,
+      umbral_apertura: umbral,
+      faltantes: 0,
+      ninos: []
+    };
+  });
+
+  infantes.forEach(infante => {
+    let esquemaCompleto = true;
+    const dosisAplicadas = aplicaciones.filter(a => a.paciente_id === infante.id);
+
+    vacunasRutina.forEach(vac => {
+      if (infante.edad_meses >= (vac.edad_minima_meses ?? 0)) {
+        const dosisPuestas = dosisAplicadas.filter(a => a.vacuna_id === vac.id).length;
+        const requeridas = vac.dosis_totales || 1;
+
+        if (dosisPuestas < requeridas) {
+          esquemaCompleto = false;
+          const entry = mapaVacunas[vac.id];
+          entry.faltantes += 1;
+          entry.ninos.push({
+            id: infante.id,
+            nombre: infante.nombre,
+            apellido: infante.apellido,
+            cedula: infante.cedula,
+            representante_nombre: infante.representante_nombre || null,
+            cedula_representante: infante.cedula_representante,
+            telefono: infante.telefono,
+            sector: infante.sector || 'Sin sector',
+            edad_meses: infante.edad_meses,
+            dosis_aplicadas: dosisPuestas,
+            dosis_requeridas: requeridas
+          });
+        }
+      }
+    });
+
+    if (esquemaCompleto) infantesProtegidos++;
+  });
+
+  const ranking = Object.values(mapaVacunas)
+    .filter(v => v.faltantes > 0)
+    .map(v => ({ id: v.id, nombre: v.nombre, faltantes: v.faltantes }))
+    .sort((a, b) => b.faltantes - a.faltantes)
+    .slice(0, 5);
+
+  const estadoRank = { LISTO_PARA_ABRIR: 0, EN_ESPERA_QUORUM: 1, MONODOSIS: 2, SIN_PENDIENTES: 3 };
+
+  const convocatoriasFrasco = Object.values(mapaVacunas).map(v => {
+    const pendientes = v.faltantes;
+    let estadoApertura = 'SIN_PENDIENTES';
+    if (pendientes > 0) {
+      if (v.dosis_por_frasco <= 1) estadoApertura = 'MONODOSIS';
+      else if (pendientes >= v.umbral_apertura) estadoApertura = 'LISTO_PARA_ABRIR';
+      else estadoApertura = 'EN_ESPERA_QUORUM';
+    }
+
+    const porcentajeUmbral = v.dosis_por_frasco <= 1
+      ? (pendientes > 0 ? 100 : 0)
+      : Math.min(Math.round((pendientes / v.umbral_apertura) * 100), 999);
+
+    return {
+      vacuna_id: v.vacuna_id,
+      nombre: v.nombre,
+      es_liofilizada: v.es_liofilizada,
+      dosis_por_frasco: v.dosis_por_frasco,
+      vida_util_abierto_horas: v.vida_util_abierto_horas,
+      umbral_apertura: v.umbral_apertura,
+      ninos_pendientes: pendientes,
+      porcentaje_umbral: porcentajeUmbral,
+      frascos_requeridos: pendientes > 0 ? Math.ceil(pendientes / v.dosis_por_frasco) : 0,
+      estado_apertura: estadoApertura,
+      ninos: v.ninos
+    };
+  }).sort((a, b) => {
+    const diffEstado = estadoRank[a.estado_apertura] - estadoRank[b.estado_apertura];
+    return diffEstado !== 0 ? diffEstado : b.porcentaje_umbral - a.porcentaje_umbral;
+  });
+
+  return {
+    total_infantes: totalInfantes,
+    protegidos: infantesProtegidos,
+    riesgo: totalInfantes - infantesProtegidos,
+    cobertura_pct: totalInfantes > 0 ? parseFloat(((infantesProtegidos / totalInfantes) * 100).toFixed(1)) : 0,
+    ranking_brechas: ranking,
+    convocatorias_frasco: convocatoriasFrasco,
+    resumen_frascos: {
+      listos_para_abrir: convocatoriasFrasco.filter(c => c.estado_apertura === 'LISTO_PARA_ABRIR').length,
+      en_espera_quorum: convocatoriasFrasco.filter(c => c.estado_apertura === 'EN_ESPERA_QUORUM').length,
+      monodosis_pendientes: convocatoriasFrasco.filter(c => c.estado_apertura === 'MONODOSIS').length
+    }
+  };
+};
+
+const notificarQuorumPaiSiCorresponde = async () => {
+  try {
+    const estado = await calcularEstadoPai();
+    const listos = (estado.convocatorias_frasco || []).filter(c => c.estado_apertura === 'LISTO_PARA_ABRIR');
+    if (listos.length === 0) return;
+
+    const staffRes = await pool.query(`
+      SELECT u.id
+      FROM usuarios u
+      JOIN roles r ON u.rol_id = r.id
+      WHERE u.activo = true AND LOWER(r.nombre) IN ('admin', 'medico', 'vocero')
+    `);
+    if (staffRes.rows.length === 0) return;
+
+    for (const conv of listos) {
+      const titulo = `¡Quórum PAI listo: ${conv.nombre}!`;
+      const existeReciente = await pool.query(
+        `SELECT 1 FROM notificaciones_usuarios
+         WHERE titulo = $1 AND created_at >= NOW() - INTERVAL '24 hours' LIMIT 1`,
+        [titulo]
+      );
+      if (existeReciente.rows.length > 0) continue;
+
+      const mensaje = `Ya hay ${conv.ninos_pendientes} niños pendientes (tope ${conv.umbral_apertura} para frasco de ${conv.dosis_por_frasco} dosis). Revisa el Dashboard PAI para contactar representantes y convocar jornada.`;
+      for (const u of staffRes.rows) {
+        await pool.query(
+          `INSERT INTO notificaciones_usuarios (usuario_id, titulo, mensaje, leida)
+           VALUES ($1, $2, $3, false)`,
+          [u.id, titulo, mensaje]
+        );
+      }
+
+      await enviarPushExpo({
+        title: `💉 ${titulo}`,
+        body: mensaje,
+        data: { tipo: 'quorum_pai', vacuna_id: conv.vacuna_id },
+        roles: ['admin', 'medico', 'vocero']
+      });
+    }
+  } catch (err) {
+    console.warn('[PAI-QUORUM-NOTIFY] Aviso no bloqueante:', err.message);
+  }
+};
+
 // Endpoint Maestro Fase 19 + Quórum Frascos Multidosis: Radiografía Epidemiológica PAI
 app.get('/api/reportes/vacunacion-pediatrica', authenticateToken, authorizeRoles('admin', 'medico', 'vocero'), async (req, res) => {
   try {
-    // 1. Obtener vacunas del MPPS (rutina PAI vs especiales/post-exposición)
-    const vacunasRes = await pool.query('SELECT * FROM cat_vacunas_mpps ORDER BY edad_minima_meses ASC, id ASC');
-    const todasVacunas = vacunasRes.rows;
-    const vacunasRutina = todasVacunas.filter(v => v.es_rutina_pai !== false);
-
-    // 2. Obtener todos los niños activos (<= 12 años = 144 meses) con datos de contacto y sector
-    const pacientesRes = await pool.query(`
-      SELECT p.id, p.cedula, p.cedula_representante, p.nombre, p.apellido, p.telefono,
-             p.fecha_nacimiento, s.nombre AS sector,
-             (EXTRACT(YEAR FROM age(CURRENT_DATE, p.fecha_nacimiento)) * 12 + 
-              EXTRACT(MONTH FROM age(CURRENT_DATE, p.fecha_nacimiento)))::INTEGER AS edad_meses
-      FROM pacientes p
-      LEFT JOIN sectores s ON p.sector_id = s.id
-      WHERE p.activo = true AND p.fecha_nacimiento IS NOT NULL 
-        AND p.fecha_nacimiento >= (CURRENT_DATE - INTERVAL '12 years')
-      ORDER BY p.fecha_nacimiento DESC
-    `);
-
-    const infantes = pacientesRes.rows;
-    infantes.forEach(i => { i.edad_meses = Number(i.edad_meses) || 0; });
-    const infantIds = infantes.map(p => p.id);
-
-    // 3. Obtener las dosis aplicadas de estos infantes
-    let aplicaciones = [];
-    if (infantIds.length > 0) {
-      const appRes = await pool.query(`
-        SELECT paciente_id, vacuna_id, numero_dosis
-        FROM registro_vacunacion
-        WHERE paciente_id = ANY($1)
-      `, [infantIds]);
-      aplicaciones = appRes.rows;
-    }
-
-    // 4. Motor Analítico: Cobertura PAI rutinaria + Quórum para apertura de frascos multidosis
-    const totalInfantes = infantes.length;
-    let infantesProtegidos = 0;
-    const mapaVacunas = {};
-
-    vacunasRutina.forEach(v => {
-      const dosisFrasco = Math.max(parseInt(v.dosis_por_frasco, 10) || 1, 1);
-      const umbral = Math.max(parseInt(v.umbral_apertura, 10) || 1, 1);
-      mapaVacunas[v.id] = {
-        vacuna_id: v.id,
-        id: v.id,
-        nombre: v.nombre,
-        edad_minima_meses: v.edad_minima_meses ?? 0,
-        dosis_totales: v.dosis_totales || 1,
-        es_liofilizada: !!v.es_liofilizada,
-        dosis_por_frasco: dosisFrasco,
-        vida_util_abierto_horas: parseInt(v.vida_util_abierto_horas, 10) || 0,
-        umbral_apertura: umbral,
-        faltantes: 0,
-        ninos: []
-      };
-    });
-
-    infantes.forEach(infante => {
-      let esquemaCompleto = true;
-      const dosisAplicadas = aplicaciones.filter(a => a.paciente_id === infante.id);
-
-      vacunasRutina.forEach(vac => {
-        if (infante.edad_meses >= (vac.edad_minima_meses ?? 0)) {
-          const dosisPuestas = dosisAplicadas.filter(a => a.vacuna_id === vac.id).length;
-          const requeridas = vac.dosis_totales || 1;
-
-          if (dosisPuestas < requeridas) {
-            esquemaCompleto = false;
-            const entry = mapaVacunas[vac.id];
-            entry.faltantes += 1;
-            entry.ninos.push({
-              id: infante.id,
-              nombre: infante.nombre,
-              apellido: infante.apellido,
-              cedula: infante.cedula,
-              cedula_representante: infante.cedula_representante,
-              telefono: infante.telefono,
-              sector: infante.sector || 'Sin sector',
-              edad_meses: infante.edad_meses,
-              dosis_aplicadas: dosisPuestas,
-              dosis_requeridas: requeridas
-            });
-          }
-        }
-      });
-
-      if (esquemaCompleto) infantesProtegidos++;
-    });
-
-    // 5. Ordenar Top 5 de brechas epidemiológicas (compatibilidad con APK actual)
-    const ranking = Object.values(mapaVacunas)
-      .filter(v => v.faltantes > 0)
-      .map(v => ({ id: v.id, nombre: v.nombre, faltantes: v.faltantes }))
-      .sort((a, b) => b.faltantes - a.faltantes)
-      .slice(0, 5);
-
-    // 6. Estado de convocatoria por frasco multidosis
-    const estadoRank = {
-      LISTO_PARA_ABRIR: 0,
-      EN_ESPERA_QUORUM: 1,
-      MONODOSIS: 2,
-      SIN_PENDIENTES: 3
-    };
-
-    const convocatoriasFrasco = Object.values(mapaVacunas).map(v => {
-      const pendientes = v.faltantes;
-      let estadoApertura = 'SIN_PENDIENTES';
-      if (pendientes > 0) {
-        if (v.dosis_por_frasco <= 1) {
-          estadoApertura = 'MONODOSIS';
-        } else if (pendientes >= v.umbral_apertura) {
-          estadoApertura = 'LISTO_PARA_ABRIR';
-        } else {
-          estadoApertura = 'EN_ESPERA_QUORUM';
-        }
-      }
-
-      const porcentajeUmbral = v.dosis_por_frasco <= 1
-        ? (pendientes > 0 ? 100 : 0)
-        : Math.min(Math.round((pendientes / v.umbral_apertura) * 100), 999);
-
-      return {
-        vacuna_id: v.vacuna_id,
-        nombre: v.nombre,
-        es_liofilizada: v.es_liofilizada,
-        dosis_por_frasco: v.dosis_por_frasco,
-        vida_util_abierto_horas: v.vida_util_abierto_horas,
-        umbral_apertura: v.umbral_apertura,
-        ninos_pendientes: pendientes,
-        porcentaje_umbral: porcentajeUmbral,
-        frascos_requeridos: pendientes > 0 ? Math.ceil(pendientes / v.dosis_por_frasco) : 0,
-        estado_apertura: estadoApertura,
-        ninos: v.ninos
-      };
-    }).sort((a, b) => {
-      const diffEstado = estadoRank[a.estado_apertura] - estadoRank[b.estado_apertura];
-      if (diffEstado !== 0) return diffEstado;
-      return b.porcentaje_umbral - a.porcentaje_umbral;
-    });
-
-    res.json({
-      total_infantes: totalInfantes,
-      protegidos: infantesProtegidos,
-      riesgo: totalInfantes - infantesProtegidos,
-      cobertura_pct: totalInfantes > 0 ? parseFloat(((infantesProtegidos / totalInfantes) * 100).toFixed(1)) : 0,
-      ranking_brechas: ranking,
-      convocatorias_frasco: convocatoriasFrasco,
-      resumen_frascos: {
-        listos_para_abrir: convocatoriasFrasco.filter(c => c.estado_apertura === 'LISTO_PARA_ABRIR').length,
-        en_espera_quorum: convocatoriasFrasco.filter(c => c.estado_apertura === 'EN_ESPERA_QUORUM').length,
-        monodosis_pendientes: convocatoriasFrasco.filter(c => c.estado_apertura === 'MONODOSIS').length
-      }
-    });
-
+    const estado = await calcularEstadoPai();
+    res.json(estado);
   } catch (error) {
     console.error("Error generando analíticas PAI:", error);
     res.status(500).json({ error: 'Error generando analíticas PAI' });
@@ -2730,6 +2838,17 @@ app.post('/api/jornadas', apiLimiter, authenticateToken, authorizeRoles('admin',
     }
 
     await client.query('COMMIT');
+
+    // Disparar notificaciones Push reales a la comunidad sin bloquear la respuesta
+    setImmediate(() => {
+      enviarPushExpo({
+        title: `📢 Jornada: ${titulo}`,
+        body: `${fecha} · ${lugar}`,
+        data: { tipo: 'jornada', jornada_id },
+        excludeUserId: req.user.id
+      }).catch(() => {});
+    });
+
     res.json({ success: true, jornada_id, notificados: resU.rowCount });
   } catch (error) {
     if (client) await client.query('ROLLBACK');
@@ -2854,6 +2973,19 @@ app.get('/api/ia/alertas-predictivas', authenticateToken, authorizeRoles('admin'
         });
       });
     }
+
+    // 3. Alertas de Quórum PAI Multidosis (cuando se alcanza el tope de niños para abrir frasco)
+    const paiEstado = await calcularEstadoPai();
+    const vacunasListas = (paiEstado.convocatorias_frasco || []).filter(c => c.estado_apertura === 'LISTO_PARA_ABRIR');
+    vacunasListas.forEach(conv => {
+      alertas.push({
+        tipo: 'quorum_pai',
+        nivel: 'alta',
+        vacuna_id: conv.vacuna_id,
+        titulo: `¡Quórum PAI listo: ${conv.nombre}!`,
+        mensaje: `Ya hay ${conv.ninos_pendientes} niños pendientes (tope ${conv.umbral_apertura} para frasco de ${conv.dosis_por_frasco} dosis${conv.vida_util_abierto_horas === 6 ? ', límite 6h' : ''}). Toca para ver representantes y convocar.`
+      });
+    });
 
     res.json(alertas);
   } catch (error) {
